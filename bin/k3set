@@ -1,0 +1,889 @@
+#!/bin/bash
+# k3set: mantiene un k3s a nodo singolo per progetti web e gestisce chi può
+# deployare. Da root: il kubeconfig di amministratore è 600.
+#
+#   k3set user add|grant|revoke|list|kubeconfig|rotate|del ...
+#   k3set update [--version=vX.Y.Z+k3sN | --channel=stable|latest|v1.xx] [--yes]
+#   k3set prune
+#   k3set tune status | metrics on|off | gomemlimit <size>|off | zram <size>|off
+#   k3set status
+#
+# install.sh lo carica con source per usarne le funzioni.
+
+set -euo pipefail
+
+CONF=/etc/k3set/k3set.conf
+K3S_CONFIG=/etc/rancher/k3s/config.yaml
+NS=k3set
+ROLE=k3set-deployer
+MANAGED_BY=app.kubernetes.io/managed-by
+USER_LABEL=k3set/user
+NAME_RE='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+GOMEMLIMIT_DROPIN=/etc/systemd/system/k3s.service.d/k3set-gomemlimit.conf
+ZRAM_UNIT=/etc/systemd/system/k3set-zram.service
+ZRAM_SYSCTL=/etc/sysctl.d/99-k3set-zram.conf
+ZRAM_STATE=/run/k3set-zram
+
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+export PATH=$PATH:/usr/local/bin
+
+log() { echo "k3set: $*" >&2; }
+die() { log "$*"; exit 1; }
+
+require_root() {
+    [ "$EUID" -eq 0 ] || die "serve root: sudo k3set $*"
+}
+
+check_name() {
+    [[ "$1" =~ $NAME_RE ]] && [ ${#1} -le 63 ] || die "nome non valido: '$1' (minuscole, cifre e trattini, massimo 63)"
+}
+
+# --- configurazione ---------------------------------------------------------
+
+CLUSTER=
+API_DOMAINS=
+ACME_EMAIL=
+
+load_conf() {
+    [ -f "$CONF" ] || die "manca $CONF: lancia install.sh"
+    # shellcheck source=/dev/null
+    . "$CONF"
+    [ -n "$CLUSTER" ] || die "CLUSTER è vuoto in $CONF"
+    [[ "$CLUSTER" =~ $NAME_RE ]] && [ ${#CLUSTER} -le 63 ] \
+        || die "CLUSTER='$CLUSTER' in $CONF non è valido: minuscole, cifre e trattini (es. host5)"
+    local d
+    for d in $(api_domains); do
+        [[ "$d" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$ ]] \
+            || die "API_DOMAINS in $CONF: nome non valido '$d'"
+    done
+}
+
+# API_DOMAINS uno per riga.
+api_domains() {
+    tr ',' '\n' <<< "$API_DOMAINS" | tr -d ' \t' | grep -v '^$' || true
+}
+
+# --- /etc/rancher/k3s/config.yaml -------------------------------------------
+# Letto e riscritto con yq (quello Python di Debian, sintassi jq). k3set
+# gestisce node-name, tls-san, write-kubeconfig-mode (install.sh) e disable
+# (k3set tune): le altre chiavi restano come sono.
+
+k3s_conf_json() {
+    if [ -s "$K3S_CONFIG" ]; then
+        yq -c '. // {}' "$K3S_CONFIG"
+    else
+        echo '{}'
+    fi
+}
+
+# Valore di una chiave, una riga per elemento se è una lista.
+k3s_conf_get() {
+    k3s_conf_json | jq -r --arg k "$1" '.[$k] // empty | if type == "array" then .[] else . end'
+}
+
+# Applica un filtro jq a config.yaml. Argomenti: quelli di jq.
+k3s_conf_edit() {
+    local json tmp
+    json=$(k3s_conf_json | jq "$@")
+    install -d -m 755 "$(dirname "$K3S_CONFIG")"
+    tmp=$(mktemp "$K3S_CONFIG.XXXXXX")
+    {
+        echo "# Letto da k3s a ogni avvio. Scritto da k3set: install.sh e k3set tune."
+        yq -y . <<< "$json"
+    } > "$tmp"
+    chmod 600 "$tmp"
+    mv "$tmp" "$K3S_CONFIG"
+}
+
+# --- k3s ----------------------------------------------------------------------
+
+k3s_version() {
+    k3s --version 2>/dev/null | grep -oP 'v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+' | head -1 || true
+}
+
+# Attende l'API server e il nodo Ready.
+wait_ready() {
+    local i
+    for _ in $(seq 1 90); do
+        if kubectl get --raw /readyz >/dev/null 2>&1 \
+            && kubectl wait --for=condition=Ready node --all --timeout=5s >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 2
+    done
+    die "k3s non è pronto dopo 3 minuti: journalctl -u k3s"
+}
+
+restart_k3s() {
+    log "riavvio k3s (i pod non si fermano)"
+    systemctl restart k3s
+    wait_ready
+}
+
+# Nomi DNS nel certificato servito dall'API server, uno per riga.
+api_cert_dns_names() {
+    echo | timeout 10 openssl s_client -connect 127.0.0.1:6443 2>/dev/null \
+        | openssl x509 -noout -ext subjectAltName 2>/dev/null \
+        | grep -o 'DNS:[^,[:space:]]*' | sed 's/^DNS://' || true
+}
+
+# Nomi DNS del certificato API che vengono da tls-san: tolti quelli che k3s
+# aggiunge da sé (kubernetes*, localhost, node-name).
+api_cert_san_names() {
+    local node
+    node=$(k3s_conf_get node-name)
+    api_cert_dns_names | grep -vxE "kubernetes(\..*)?|localhost|${node:-localhost}" || true
+}
+
+# Versione dal canale di update.k3s.io (stable, latest, v1.xx).
+channel_version() {
+    curl -sfL --max-time 10 "https://update.k3s.io/v1-release/channels/$1" -o /dev/null -w '%{url_effective}' 2>/dev/null \
+        | grep -oP 'v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+' || true
+}
+
+# --- Traefik ------------------------------------------------------------------
+
+# Major del chart di Traefik che k3s installa (es. 39). Dal manifest che k3s
+# scrive all'avvio: la HelmChart nel cluster, subito dopo un aggiornamento,
+# può essere ancora quella della versione precedente. Vuoto se non si
+# riesce a leggerlo.
+traefik_chart_major() {
+    local chart="" manifest=/var/lib/rancher/k3s/server/manifests/traefik.yaml
+    if [ -f "$manifest" ]; then
+        chart=$(grep -oP 'charts/traefik-[0-9]+\.\S+' "$manifest" | head -1 || true)
+    fi
+    for _ in $(seq 1 30); do
+        [ -n "$chart" ] && break
+        chart=$(kubectl -n kube-system get helmchart traefik -o jsonpath='{.spec.chart}' 2>/dev/null || true)
+        [ -n "$chart" ] && break
+        sleep 2
+    done
+    grep -oP 'traefik-\K[0-9]+(?=\.)' <<< "$chart" | head -1 || true
+}
+
+# values del chart. Dalla 39 le opzioni delle porte stanno sotto
+# ports.<nome>.http: le chiavi vecchie vengono ignorate in silenzio (niente
+# redirect, http:// risponde 404) e lo schema le rifiuta, quindi i due
+# formati non si possono mischiare.
+traefik_values() {
+    local major=$1 web websecure args
+    if [ -n "$major" ] && [ "$major" -lt 39 ]; then
+        web='{redirections: {entryPoint: {to: "websecure", scheme: "https", permanent: true}}}'
+        websecure='{tls: {enabled: true, certResolver: "letsencrypt"}}'
+    else
+        web='{http: {redirections: {entryPoint: {to: "websecure", scheme: "https", permanent: true}}}}'
+        websecure='{http: {tls: {enabled: true, certResolver: "letsencrypt"}}}'
+    fi
+    args='[
+        "--certificatesresolvers.letsencrypt.acme.storage=/data/acme.json",
+        "--certificatesresolvers.letsencrypt.acme.httpchallenge=true",
+        "--certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web",
+        "--entrypoints.websecure.transport.respondingTimeouts.readTimeout=0"
+    ] + (if $email == "" then [] else ["--certificatesresolvers.letsencrypt.acme.email=" + $email] end)'
+    jq -n --arg email "$ACME_EMAIL" "{
+        persistence: {enabled: true},
+        additionalArguments: ($args),
+        ports: {web: $web, websecure: $websecure},
+        service: {spec: {externalTrafficPolicy: \"Local\"}}
+    }" | yq -y .
+}
+
+# HelmChartConfig di Traefik. Se cambia, k3s rilancia il job helm-install
+# e il rollout di Traefik: si attende la fine di entrambi.
+traefik_apply() {
+    local major values out old_hash hash="" done=""
+    major=$(traefik_chart_major)
+    if [ -n "$major" ]; then
+        log "chart di Traefik: $major"
+    else
+        log "versione del chart di Traefik non letta, uso il formato della 39 e successive"
+    fi
+    values=$(traefik_values "$major")
+    old_hash=$(traefik_job_hash)
+    out=$(jq -n --arg v "$values" '{
+        apiVersion: "helm.cattle.io/v1",
+        kind: "HelmChartConfig",
+        metadata: {name: "traefik", namespace: "kube-system", labels: {"app.kubernetes.io/managed-by": "k3set"}},
+        spec: {valuesContent: $v}
+    }' | kubectl apply -f -)
+    log "$out"
+    # helm-controller segna l'hash della configurazione sul job
+    # helm-install-traefik: se la configurazione è cambiata, si attende il
+    # job nuovo (hash diverso) finito con successo.
+    for _ in $(seq 1 150); do
+        hash=$(traefik_job_hash)
+        done=$(kubectl -n kube-system get job helm-install-traefik -o jsonpath='{.status.succeeded}' 2>/dev/null || true)
+        if [ "$done" = 1 ] && { [[ "$out" == *unchanged ]] || [ "$hash" != "$old_hash" ]; }; then
+            break
+        fi
+        sleep 2
+    done
+    [ "$done" = 1 ] || die "il job helm-install-traefik non è terminato: kubectl -n kube-system logs job/helm-install-traefik"
+    kubectl -n kube-system rollout status deploy/traefik --timeout=300s >/dev/null \
+        || die "rollout di Traefik non terminato: kubectl -n kube-system describe deploy/traefik"
+    log "Traefik pronto"
+}
+
+traefik_job_hash() {
+    kubectl -n kube-system get job helm-install-traefik -o json 2>/dev/null \
+        | jq -r '.spec.template.spec.containers[0].env // [] | map(select(.name == "CONFIG_HASH")) | .[0].value // ""' || true
+}
+
+# --- utenti -------------------------------------------------------------------
+
+user_exists() {
+    [ "$(kubectl -n "$NS" get sa "$1" -o jsonpath='{.metadata.labels.app\.kubernetes\.io/managed-by}' 2>/dev/null)" = k3set ]
+}
+
+require_user() {
+    check_name "$1"
+    user_exists "$1" || die "utente '$1' non trovato"
+}
+
+user_is_global() {
+    kubectl get clusterrolebinding "k3set-$1" >/dev/null 2>&1
+}
+
+# Namespace concessi all'utente, in ordine di concessione.
+user_namespaces() {
+    kubectl get rolebinding -A -l "$USER_LABEL=$1" -o json \
+        | jq -r '.items | sort_by(.metadata.creationTimestamp) | .[].metadata.namespace'
+}
+
+# Label comuni, come oggetto JSON.
+labels_json() {
+    jq -cn --arg u "$1" '{"app.kubernetes.io/managed-by": "k3set", "k3set/user": $u}'
+}
+
+binding_json() {
+    local kind=$1 user=$2 ns=${3:-}
+    jq -n --arg kind "$kind" --arg u "$user" --arg ns "$ns" --arg role "$ROLE" --arg sans "$NS" \
+        --argjson labels "$(labels_json "$user")" '{
+        apiVersion: "rbac.authorization.k8s.io/v1",
+        kind: $kind,
+        metadata: ({name: ("k3set-" + $u), labels: $labels} + (if $ns == "" then {} else {namespace: $ns} end)),
+        roleRef: {apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: $role},
+        subjects: [{kind: "ServiceAccount", name: $u, namespace: $sans}]
+    }'
+}
+
+# Crea una Secret del token e attende che k3s la riempia. Il nome ha un
+# suffisso casuale: il token di una Secret service-account-token dipende solo
+# dai nomi di Secret e ServiceAccount, quindi una Secret ricreata con lo
+# stesso nome darebbe lo stesso token e rotate non invaliderebbe niente.
+create_token() {
+    local user=$1 name
+    name=$(jq -n --arg u "$user" --arg ns "$NS" --argjson labels "$(labels_json "$user")" '{
+        apiVersion: "v1",
+        kind: "Secret",
+        type: "kubernetes.io/service-account-token",
+        metadata: {generateName: ($u + "-token-"), namespace: $ns, labels: $labels,
+                   annotations: {"kubernetes.io/service-account.name": $u}}
+    }' | kubectl create -f - -o jsonpath='{.metadata.name}')
+    for _ in $(seq 1 30); do
+        [ -n "$(kubectl -n "$NS" get secret "$name" -o jsonpath='{.data.token}' 2>/dev/null)" ] && return 0
+        sleep 1
+    done
+    die "il token di '$user' non è stato generato"
+}
+
+# Secret dei token dell'utente, la più recente per ultima.
+token_secrets() {
+    kubectl -n "$NS" get secret -l "$USER_LABEL=$1" --field-selector type=kubernetes.io/service-account-token -o json \
+        | jq -r '.items | sort_by(.metadata.creationTimestamp) | .[].metadata.name'
+}
+
+ensure_namespace() {
+    local ns=$1
+    kubectl get namespace "$ns" >/dev/null 2>&1 && return 0
+    jq -n --arg ns "$ns" '{apiVersion: "v1", kind: "Namespace",
+        metadata: {name: $ns, labels: {"app.kubernetes.io/managed-by": "k3set"}}}' \
+        | kubectl create -f - >/dev/null
+    log "creato il namespace $ns"
+}
+
+# Argomenti: <nome> <ns>... | --all
+parse_targets() {
+    local ns
+    [ $# -gt 0 ] || die "indica dei namespace oppure --all"
+    if [ "$1" = --all ]; then
+        [ $# -eq 1 ] || die "--all non va insieme a dei namespace"
+        return 0
+    fi
+    for ns in "$@"; do
+        [ "$ns" != --all ] || die "--all non va insieme a dei namespace"
+        check_name "$ns"
+        [ "$ns" != "$NS" ] || die "il namespace $NS contiene i token degli utenti, non si concede"
+    done
+}
+
+user_grant() {
+    local user=$1 ns; shift
+    parse_targets "$@"
+    if [ "$1" = --all ]; then
+        binding_json ClusterRoleBinding "$user" | kubectl apply -f - >/dev/null
+        kubectl delete rolebinding -A -l "$USER_LABEL=$user" >/dev/null
+        log "$user: accesso globale"
+        return 0
+    fi
+    user_is_global "$user" && die "$user ha già l'accesso globale: prima k3set user revoke $user --all"
+    for ns in "$@"; do
+        ensure_namespace "$ns"
+        binding_json RoleBinding "$user" "$ns" | kubectl apply -f - >/dev/null
+        log "$user: accesso a $ns"
+    done
+}
+
+cmd_user_add() {
+    [ $# -ge 1 ] || die "uso: k3set user add <nome> [<ns>... | --all]"
+    local user=$1; shift
+    check_name "$user"
+    user_exists "$user" && die "l'utente '$user' esiste già"
+    [ $# -eq 0 ] || parse_targets "$@"
+    jq -n --arg u "$user" --arg ns "$NS" --argjson labels "$(labels_json "$user")" '{
+        apiVersion: "v1", kind: "ServiceAccount",
+        metadata: {name: $u, namespace: $ns, labels: $labels}
+    }' | kubectl create -f - >/dev/null
+    create_token "$user"
+    log "creato l'utente $user"
+    if [ $# -eq 0 ]; then
+        log "$user non ha accessi: k3set user grant $user <ns>... | --all"
+    else
+        user_grant "$user" "$@"
+    fi
+    log "kubeconfig: k3set user kubeconfig $user"
+}
+
+cmd_user_grant() {
+    [ $# -ge 2 ] || die "uso: k3set user grant <nome> <ns>... | --all"
+    require_user "$1"
+    user_grant "$@"
+}
+
+cmd_user_revoke() {
+    [ $# -ge 2 ] || die "uso: k3set user revoke <nome> <ns>... | --all"
+    local user=$1 ns; shift
+    require_user "$user"
+    parse_targets "$@"
+    if [ "$1" = --all ]; then
+        kubectl delete clusterrolebinding "k3set-$user" --ignore-not-found >/dev/null
+        kubectl delete rolebinding -A -l "$USER_LABEL=$user" >/dev/null
+        log "$user: nessun accesso"
+        return 0
+    fi
+    user_is_global "$user" && die "$user ha l'accesso globale: k3set user revoke $user --all"
+    for ns in "$@"; do
+        if kubectl -n "$ns" get rolebinding "k3set-$user" >/dev/null 2>&1; then
+            kubectl -n "$ns" delete rolebinding "k3set-$user" >/dev/null
+            log "$user: tolto l'accesso a $ns"
+        else
+            log "$user: non aveva accesso a $ns"
+        fi
+    done
+}
+
+# Utenti come JSON: [{name, global, namespaces, created}].
+users_json() {
+    local sas crbs rbs
+    sas=$(kubectl -n "$NS" get sa -l "$MANAGED_BY=k3set" -o json)
+    crbs=$(kubectl get clusterrolebinding -l "$USER_LABEL" -o json)
+    rbs=$(kubectl get rolebinding -A -l "$USER_LABEL" -o json)
+    jq -n --argjson sa "$sas" --argjson crb "$crbs" --argjson rb "$rbs" '
+        [$sa.items[] | .metadata.name as $n | {
+            name: $n,
+            global: any($crb.items[]; .metadata.labels["k3set/user"] == $n),
+            namespaces: [$rb.items[] | select(.metadata.labels["k3set/user"] == $n)]
+                | sort_by(.metadata.creationTimestamp) | map(.metadata.namespace),
+            created: .metadata.creationTimestamp
+        }]'
+}
+
+cmd_user_list() {
+    local json
+    json=$(users_json)
+    case "${1:-}" in
+        --json) jq . <<< "$json"; return 0 ;;
+        "") ;;
+        *) die "uso: k3set user list [--json]" ;;
+    esac
+    {
+        echo "NOME	ACCESSO	CREATO"
+        jq -r '.[] | [.name,
+            (if .global then "globale" elif (.namespaces | length) == 0 then "-" else (.namespaces | join(",")) end),
+            .created] | @tsv' <<< "$json"
+    } | awk -F'\t' '{ for (i = 1; i <= NF; i++) { c[NR, i] = $i; if (length($i) > w[i]) w[i] = length($i) } }
+        END { for (r = 1; r <= NR; r++) printf "%-" w[1] + 2 "s%-" w[2] + 2 "s%s\n", c[r, 1], c[r, 2], c[r, 3] }'
+}
+
+# Server dei kubeconfig: il primo API domain, altrimenti l'IP del nodo.
+api_server() {
+    local host
+    host=$(api_domains | head -1)
+    if [ -z "$host" ]; then
+        host=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+    fi
+    [ -n "$host" ] || die "non trovo l'indirizzo dell'API server"
+    [[ "$host" == *:* ]] && host="[$host]"
+    echo "https://$host:6443"
+}
+
+cmd_user_kubeconfig() {
+    [ $# -ge 1 ] && [ $# -le 2 ] || die "uso: k3set user kubeconfig <nome> [--json]"
+    local user=$1 format=${2:-yaml} secret token ca server ns json
+    require_user "$user"
+    case "$format" in
+        yaml|--json) ;;
+        *) die "uso: k3set user kubeconfig <nome> [--json]" ;;
+    esac
+    load_conf
+    secret=$(token_secrets "$user" | tail -1)
+    [ -n "$secret" ] || die "manca il token di '$user': k3set user rotate $user"
+    token=$(kubectl -n "$NS" get secret "$secret" -o jsonpath='{.data.token}' | base64 -d)
+    ca=$(kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
+    server=$(api_server)
+    ns=""
+    user_is_global "$user" || ns=$(user_namespaces "$user" | head -1)
+    json=$(jq -n --arg cluster "$CLUSTER" --arg server "$server" --arg ca "$ca" \
+        --arg name "$user@$CLUSTER" --arg token "$token" --arg ns "$ns" '{
+        apiVersion: "v1",
+        kind: "Config",
+        clusters: [{name: $cluster, cluster: {server: $server, "certificate-authority-data": $ca}}],
+        users: [{name: $name, user: {token: $token}}],
+        contexts: [{name: $name, context: ({cluster: $cluster, user: $name}
+            + (if $ns == "" then {} else {namespace: $ns} end))}],
+        "current-context": $name
+    }')
+    if [ "$format" = --json ]; then
+        jq -c . <<< "$json"
+    else
+        yq -y . <<< "$json"
+    fi
+}
+
+cmd_user_rotate() {
+    [ $# -eq 1 ] || die "uso: k3set user rotate <nome>"
+    local old
+    require_user "$1"
+    old=$(token_secrets "$1")
+    create_token "$1"
+    # shellcheck disable=SC2086
+    [ -z "$old" ] || kubectl -n "$NS" delete secret $old >/dev/null
+    log "$1: token nuovo, il kubeconfig vecchio non funziona più: k3set user kubeconfig $1"
+}
+
+cmd_user_del() {
+    [ $# -eq 1 ] || die "uso: k3set user del <nome>"
+    local user=$1 left
+    require_user "$user"
+    kubectl delete clusterrolebinding -l "$USER_LABEL=$user" >/dev/null
+    kubectl delete rolebinding -A -l "$USER_LABEL=$user" >/dev/null
+    kubectl -n "$NS" delete secret -l "$USER_LABEL=$user" >/dev/null
+    kubectl -n "$NS" delete sa "$user" >/dev/null
+    left=$(kubectl get clusterrolebinding,rolebinding,secret,serviceaccount -A -l "$USER_LABEL=$user" -o name)
+    [ -z "$left" ] || die "restano oggetti di $user: $left"
+    log "utente $user rimosso"
+}
+
+cmd_user() {
+    local sub=${1:-}
+    [ $# -eq 0 ] || shift
+    case "$sub" in
+        add) cmd_user_add "$@" ;;
+        grant) cmd_user_grant "$@" ;;
+        revoke) cmd_user_revoke "$@" ;;
+        list) cmd_user_list "$@" ;;
+        kubeconfig) cmd_user_kubeconfig "$@" ;;
+        rotate) cmd_user_rotate "$@" ;;
+        del) cmd_user_del "$@" ;;
+        *) die "uso: k3set user add|grant|revoke|list|kubeconfig|rotate|del (k3set --help)" ;;
+    esac
+}
+
+# --- update -------------------------------------------------------------------
+
+minor_of() { sed 's/^v[0-9]*\.\([0-9]*\)\..*/\1/' <<< "$1"; }
+
+# Confronto di versioni k3s: stampa -1, 0 o 1.
+version_cmp() {
+    local a b
+    a=$(sed -E 's/^v([0-9]+)\.([0-9]+)\.([0-9]+)\+k3s([0-9]+)$/\1 \2 \3 \4/' <<< "$1")
+    b=$(sed -E 's/^v([0-9]+)\.([0-9]+)\.([0-9]+)\+k3s([0-9]+)$/\1 \2 \3 \4/' <<< "$2")
+    awk -v a="$a" -v b="$b" 'BEGIN {
+        split(a, x, " "); split(b, y, " ")
+        for (i = 1; i <= 4; i++) { if (x[i] + 0 > y[i] + 0) { print 1; exit } if (x[i] + 0 < y[i] + 0) { print -1; exit } }
+        print 0 }'
+}
+
+# Copia del datastore SQLite di k3s, con l'API di backup online. Si tiene
+# solo l'ultima.
+backup_datastore() {
+    local db=/var/lib/rancher/k3s/server/db/state.db dest
+    if [ ! -f "$db" ]; then
+        log "datastore non SQLite, niente backup"
+        return 0
+    fi
+    dest=/var/lib/rancher/k3s/server/db/k3set-backup-$1.db
+    rm -f /var/lib/rancher/k3s/server/db/k3set-backup-*.db
+    sqlite3 "$db" ".backup '$dest'"
+    chmod 600 "$dest"
+    log "backup del datastore in $dest"
+}
+
+cmd_update() {
+    local target="" channel=stable yes=false arg current cmp cur_minor tgt_minor patch avail
+    for arg in "$@"; do
+        case "$arg" in
+            --version=*) target=${arg#*=} ;;
+            --channel=*) channel=${arg#*=} ;;
+            --yes) yes=true ;;
+            *) die "uso: k3set update [--version=vX.Y.Z+k3sN | --channel=stable|latest|v1.xx] [--yes]" ;;
+        esac
+    done
+    load_conf
+    current=$(k3s_version)
+    [ -n "$current" ] || die "k3s non è installato"
+    if [ -z "$target" ]; then
+        target=$(channel_version "$channel")
+        [ -n "$target" ] || die "canale '$channel' non trovato su update.k3s.io"
+    fi
+    [[ "$target" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$ ]] || die "versione non valida: $target"
+
+    cmp=$(version_cmp "$target" "$current")
+    cur_minor=$(minor_of "$current")
+    tgt_minor=$(minor_of "$target")
+    if [ "$cmp" = 0 ]; then
+        log "k3s è già alla $current"
+        return 0
+    fi
+    [ "$cmp" = 1 ] || die "$target è più vecchia della $current: il downgrade non si fa"
+    if [ $((tgt_minor - cur_minor)) -gt 1 ]; then
+        die "da 1.$cur_minor a 1.$tgt_minor: un minor alla volta, k3set update --channel=v1.$((cur_minor + 1))"
+    fi
+
+    if [ "$tgt_minor" = "$cur_minor" ]; then
+        log "aggiornamento di patch: $current → $target"
+    else
+        log "aggiornamento di minor: $current → $target"
+        patch=$(channel_version "v1.$cur_minor")
+        if [ -n "$patch" ] && [ "$(version_cmp "$patch" "$current")" = 1 ]; then
+            log "per restare sulla 1.$cur_minor ($patch): k3set update --channel=v1.$cur_minor"
+        fi
+    fi
+    if [ "$yes" != true ]; then
+        log "per procedere: k3set update${*:+ $*} --yes"
+        return 0
+    fi
+
+    wait_ready
+    avail=$(df -m / | awk 'NR==2 {print $4}')
+    [ "$avail" -ge 300 ] || die "servono 300 MB liberi su /, ce ne sono $avail: k3set prune"
+    backup_datastore "$current"
+
+    log "aggiorno k3s a $target"
+    # Le variabili K3S_* dell'ambiente l'installer le copierebbe nella unit.
+    curl -sfL https://get.k3s.io | env -u K3S_VERSION -u K3S_CHANNEL INSTALL_K3S_VERSION="$target" sh -
+    wait_ready
+    # Il chart di Traefik può essere cambiato: i values si rigenerano.
+    traefik_apply
+    log "k3s $(k3s_version)"
+}
+
+# --- prune --------------------------------------------------------------------
+
+cmd_prune() {
+    [ $# -eq 0 ] || die "uso: k3set prune"
+    local data=/var/lib/rancher/k3s/data current dir size before after
+    before=$(df -m / | awk 'NR==2 {print $4}')
+    # A ogni aggiornamento k3s estrae i binari in una cartella nuova e tiene
+    # le vecchie (previous è solo l'ultima). Resta quella di current.
+    current=$(readlink -f "$data/current")
+    [ -d "$current" ] || die "non trovo $data/current"
+    for dir in "$data"/*; do
+        [[ "$(basename "$dir")" =~ ^[0-9a-f]{64}$ ]] && [ "$dir" != "$current" ] || continue
+        size=$(du -sm "$dir" 2>/dev/null | awk '{print $1}')
+        rm -rf "$dir"
+        log "tolti i binari di una versione precedente di k3s: $size MB"
+    done
+    rm -f "$data/previous"
+    log "tolgo le immagini non usate"
+    k3s crictl rmi --prune 2>&1 | sed 's/^/  /' >&2 || true
+    after=$(df -m / | awk 'NR==2 {print $4}')
+    log "spazio libero su /: $before MB → $after MB"
+}
+
+# --- tune ---------------------------------------------------------------------
+
+# <n>M o <n>G, con Mi/Gi/MiB/GiB facoltativi. Stampa <n>M o <n>G.
+parse_size() {
+    if [[ "$1" =~ ^([0-9]+)([MG])(i|iB)?$ ]] && [ "${BASH_REMATCH[1]}" -gt 0 ]; then
+        echo "${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    else
+        die "dimensione non valida: '$1' (es. 256M o 1G)"
+    fi
+}
+
+tune_status() {
+    local pid limit_cfg limit_run="" anon="" dev
+    echo "metrics-server:"
+    if grep -qx metrics-server <<< "$(k3s_conf_get disable)"; then
+        echo "  spento (disable in $K3S_CONFIG)"
+    else
+        echo "  acceso"
+    fi
+    echo
+    echo "GOMEMLIMIT di k3s:"
+    limit_cfg=$(grep -oP 'GOMEMLIMIT=\K\S+' "$GOMEMLIMIT_DROPIN" 2>/dev/null || true)
+    pid=$(systemctl show -p MainPID --value k3s 2>/dev/null || echo 0)
+    if [ "${pid:-0}" != 0 ] && [ -r "/proc/$pid/environ" ]; then
+        limit_run=$(tr '\0' '\n' < "/proc/$pid/environ" | grep -oP '^GOMEMLIMIT=\K.*' || true)
+        anon=$(awk '/^Anonymous:/ {printf "%d", $2 / 1024}' "/proc/$pid/smaps_rollup" 2>/dev/null || true)
+    fi
+    echo "  configurato: ${limit_cfg:-no}"
+    echo "  in uso:      ${limit_run:-no}"
+    [ -n "$anon" ] && echo "  memoria di k3s: $anon MB"
+    [ "$limit_cfg" = "$limit_run" ] || echo "  (diversi: k3s va riavviato)"
+    echo
+    echo "zram:"
+    if systemctl is-active --quiet k3set-zram 2>/dev/null; then
+        dev=$(cat "$ZRAM_STATE" 2>/dev/null || true)
+        zramctl --output NAME,ALGORITHM,DISKSIZE,DATA,COMPR,TOTAL "$dev" 2>/dev/null | sed 's/^/  /'
+        echo "  swappiness: $(cat /proc/sys/vm/swappiness)"
+    else
+        echo "  spento"
+    fi
+    echo
+    echo "Memoria:"
+    free -m | sed 's/^/  /'
+}
+
+tune_metrics() {
+    case "${1:-}" in
+        off)
+            if grep -qx metrics-server <<< "$(k3s_conf_get disable)"; then
+                log "metrics-server è già spento"
+                return 0
+            fi
+            k3s_conf_edit '.disable = ((.disable // [] | if type == "array" then . else [.] end) + ["metrics-server"])'
+            log "metrics-server in disable di $K3S_CONFIG"
+            ;;
+        on)
+            if ! grep -qx metrics-server <<< "$(k3s_conf_get disable)"; then
+                log "metrics-server è già acceso"
+                return 0
+            fi
+            k3s_conf_edit '.disable = (.disable | if type == "array" then . else [.] end | map(select(. != "metrics-server")))
+                | if .disable == [] then del(.disable) else . end'
+            log "metrics-server tolto da disable di $K3S_CONFIG"
+            ;;
+        *) die "uso: k3set tune metrics on|off" ;;
+    esac
+    restart_k3s
+}
+
+tune_gomemlimit() {
+    local size
+    case "${1:-}" in
+        "") die "uso: k3set tune gomemlimit <size>|off" ;;
+        off)
+            if [ ! -f "$GOMEMLIMIT_DROPIN" ]; then
+                log "GOMEMLIMIT non è impostato"
+                return 0
+            fi
+            rm -f "$GOMEMLIMIT_DROPIN"
+            rmdir --ignore-fail-on-non-empty "$(dirname "$GOMEMLIMIT_DROPIN")"
+            log "tolto $GOMEMLIMIT_DROPIN"
+            ;;
+        *)
+            size=$(parse_size "$1")
+            mkdir -p "$(dirname "$GOMEMLIMIT_DROPIN")"
+            # Una drop-in e non k3s.service.env: l'installer di k3s riscrive
+            # la unit e il suo env a ogni aggiornamento.
+            cat > "$GOMEMLIMIT_DROPIN" <<EOF
+# Scritto da k3set tune
+[Service]
+Environment=GOMEMLIMIT=${size}iB
+EOF
+            log "GOMEMLIMIT=${size}iB in $GOMEMLIMIT_DROPIN"
+            ;;
+    esac
+    systemctl daemon-reload
+    restart_k3s
+}
+
+tune_zram() {
+    local size algo="" a
+    case "${1:-}" in
+        "") die "uso: k3set tune zram <size>|off" ;;
+        off)
+            if [ ! -f "$ZRAM_UNIT" ]; then
+                log "zram non è attivo"
+                return 0
+            fi
+            log "spengo zram (le pagine in swap tornano in RAM, può volerci un po')"
+            systemctl disable --now k3set-zram >/dev/null 2>&1 \
+                || die "zram non si ferma (RAM libera insufficiente per riprendere le pagine?): journalctl -u k3set-zram"
+            rm -f "$ZRAM_UNIT" "$ZRAM_SYSCTL"
+            systemctl daemon-reload
+            sysctl -q -w vm.swappiness=60 vm.page-cluster=3
+            log "zram spento"
+            return 0
+            ;;
+    esac
+    size=$(parse_size "$1")
+    # Uno zram non nostro (es. zram-generator): non se ne impila un secondo.
+    if [ ! -f "$ZRAM_UNIT" ] && grep -q zram <<< "$(swapon --show=NAME --noheadings)"; then
+        swapon --show >&2
+        die "c'è già uno swap zram non gestito da k3set"
+    fi
+    modprobe zram
+    # lz4 costa meno CPU, conta sulle VM con CPU frazionarie.
+    for a in lz4 zstd lzo-rle; do
+        grep -qw "$a" /sys/block/zram0/comp_algorithm 2>/dev/null && { algo=$a; break; }
+    done
+    # $$ è il $ protetto dall'espansione di systemd.
+    cat > "$ZRAM_UNIT" <<EOF
+# Scritto da k3set tune
+[Unit]
+Description=k3set: swap compresso in RAM (zram)
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=k3s.service swap.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '\\
+    modprobe zram && \\
+    dev=\$\$(zramctl --find --size ${size}${algo:+ --algorithm $algo}) && \\
+    mkswap "\$\$dev" >/dev/null && \\
+    swapon --priority 100 "\$\$dev" && \\
+    echo "\$\$dev" > ${ZRAM_STATE}'
+# Subito dopo lo swapoff il device può essere ancora occupato: si riprova.
+ExecStop=/bin/sh -c '\\
+    dev=\$\$(cat ${ZRAM_STATE}) || exit 0; \\
+    swapoff "\$\$dev" || exit 1; \\
+    for i in 1 2 3 4 5; do zramctl --reset "\$\$dev" 2>/dev/null && break; sleep 1; done; \\
+    rm -f ${ZRAM_STATE}'
+
+[Install]
+WantedBy=swap.target
+EOF
+    # swappiness 100: con lo swap in RAM comprimere heap inattivo costa meno
+    # che buttare le pagine dei binari e rileggerle dal disco.
+    # page-cluster 0: niente readahead, serve solo ai dischi rotanti.
+    cat > "$ZRAM_SYSCTL" <<EOF
+# Scritto da k3set tune
+vm.swappiness = 100
+vm.page-cluster = 0
+EOF
+    sysctl -q -p "$ZRAM_SYSCTL"
+    systemctl daemon-reload
+    if systemctl is-active --quiet k3set-zram; then
+        log "ridimensiono zram (le pagine in swap tornano prima in RAM)"
+        systemctl restart k3set-zram
+    else
+        systemctl enable --now k3set-zram >/dev/null 2>&1
+    fi
+    log "zram attivo: $size${algo:+, $algo}"
+    swapon --show >&2
+}
+
+cmd_tune() {
+    local sub=${1:-}
+    [ $# -eq 0 ] || shift
+    case "$sub" in
+        status) tune_status ;;
+        metrics) tune_metrics "$@" ;;
+        gomemlimit) tune_gomemlimit "$@" ;;
+        zram) tune_zram "$@" ;;
+        *) die "uso: k3set tune status | metrics on|off | gomemlimit <size>|off | zram <size>|off" ;;
+    esac
+}
+
+# --- status -------------------------------------------------------------------
+
+# Emittente e scadenza del certificato che Traefik serve per un host.
+served_cert() {
+    echo | timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$1" 2>/dev/null \
+        | openssl x509 -noout -issuer -enddate -nameopt multiline,-esc_msb 2>/dev/null \
+        | awk '/commonName/ {sub(/.*= /, ""); cn = $0} /^notAfter=/ {sub(/^notAfter=/, ""); end = $0}
+               END {if (cn == "") print "nessun certificato"; else print cn " | scade " end}'
+}
+
+cmd_status() {
+    [ $# -eq 0 ] || die "uso: k3set status"
+    local pct avail h
+    load_conf
+    echo "Cluster: $CLUSTER"
+    if systemctl is-active --quiet k3s; then
+        echo "k3s:     $(k3s_version), attivo dal $(systemctl show k3s -p ActiveEnterTimestamp --value)"
+    else
+        echo "k3s:     non attivo (journalctl -u k3s)"
+        return 1
+    fi
+    pct=$(df / | awk 'NR==2 {gsub(/%/, "", $5); print $5}')
+    avail=$(df -h / | awk 'NR==2 {print $4}')
+    echo "Disco:   ${pct}% usato, $avail liberi$([ "$pct" -ge 80 ] && echo ' (k3set prune)' || true)"
+    echo
+    echo "Nodo:"
+    kubectl get nodes -o wide | sed 's/^/  /'
+    echo
+    echo "Traefik:"
+    kubectl -n kube-system get pods -l app.kubernetes.io/name=traefik | sed 's/^/  /'
+    echo
+    echo "Memoria:"
+    free -m | sed 's/^/  /'
+    echo
+    echo "Certificato API (6443): $(api_cert_san_names | paste -sd, | sed 's/,/, /g')"
+    echo "API_DOMAINS:            $(api_domains | paste -sd, | sed 's/,/, /g')"
+    echo
+    echo "Certificati degli Ingress (TRAEFIK DEFAULT CERT = Let's Encrypt non ancora ottenuto):"
+    for h in $(kubectl get ingress -A -o json | jq -r '.items[].spec.rules[]?.host // empty' | sort -u); do
+        printf '  %-40s %s\n' "$h" "$(served_cert "$h")"
+    done
+}
+
+# --- dispatch -------------------------------------------------------------------
+
+usage() {
+    cat <<'EOF'
+k3set: k3s a nodo singolo per progetti web. Da root.
+
+  k3set user add <nome> [<ns>... | --all]     crea l'utente (senza accessi se mancano)
+  k3set user grant <nome> <ns>... | --all     concede namespace (creati se mancano) o tutto
+  k3set user revoke <nome> <ns>... | --all    toglie namespace o tutti gli accessi
+  k3set user list [--json]
+  k3set user kubeconfig <nome> [--json]       stampa il kubeconfig (--json: per la CI)
+  k3set user rotate <nome>                    token nuovo, il vecchio smette di funzionare
+  k3set user del <nome>
+
+  k3set update [--version=vX.Y.Z+k3sN | --channel=stable|latest|v1.xx] [--yes]
+  k3set prune                                 toglie la versione precedente di k3s e le immagini non usate
+  k3set tune status | metrics on|off | gomemlimit <size>|off | zram <size>|off
+  k3set status
+
+Configurazione: /etc/k3set/k3set.conf, poi si rilancia install.sh.
+EOF
+}
+
+main() {
+    local cmd=${1:-}
+    [ $# -eq 0 ] || shift
+    case "$cmd" in
+        -h|--help|help) usage; return 0 ;;
+        "") usage >&2; exit 1 ;;
+    esac
+    require_root "$cmd"
+    case "$cmd" in
+        user) cmd_user "$@" ;;
+        update) cmd_update "$@" ;;
+        prune) cmd_prune "$@" ;;
+        tune) cmd_tune "$@" ;;
+        status) cmd_status "$@" ;;
+        *) die "comando sconosciuto: $cmd (k3set --help)" ;;
+    esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

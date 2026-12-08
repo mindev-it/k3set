@@ -1,0 +1,153 @@
+# Esempio completo di progetto su k3set: Secret del registry, PVC,
+# Deployment, Service, Ingress con HTTPS, CronJob.
+#
+# Si applica nel namespace del progetto, con il kubeconfig dato da
+# k3set user kubeconfig:
+#
+#   kubectl -n <ns> apply -f app.yaml
+#
+# Con un'immagine privata la Secret del registry la crea lo script di deploy
+# (vedi github-actions/deploy.yml):
+#
+#   kubectl -n <ns> create secret docker-registry registry-credentials \
+#     --docker-server=ghcr.io --docker-username=... --docker-password=... \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#
+# Con immagini pubbliche si toglie imagePullSecrets dal Deployment.
+
+---
+# Dati persistenti: local-path, sul disco del server, ReadWriteOnce.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: myapp-data
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: myapp
+  labels:
+    app: myapp
+spec:
+  replicas: 1
+  # Con un volume ReadWriteOnce (o un database dentro il pod) il pod vecchio
+  # va fermato prima di avviare il nuovo.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: myapp
+  template:
+    metadata:
+      labels:
+        app: myapp
+    spec:
+      imagePullSecrets:
+        - name: registry-credentials
+      containers:
+        - name: myapp
+          image: nginx:alpine
+          # Con un tag che si riusa (latest, main) il nodo riscarica
+          # l'immagine a ogni rollout.
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 80
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+          # Il pod riceve traffico solo quando risponde.
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 5
+          # Riavvia il container se smette di rispondere. Forma comune a k3s
+          # e kubeset-lite (exec con wget, che alpine e busybox hanno).
+          # initialDelaySeconds alto: un riavvio durante un avvio lento (migrazioni,
+          # cache) lo farebbe ripartire all'infinito.
+          livenessProbe:
+            exec:
+              command: [wget, -q, --spider, -T, "4", "http://127.0.0.1:80/"]
+            initialDelaySeconds: 300
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: myapp-data
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: myapp
+spec:
+  type: ClusterIP
+  selector:
+    app: myapp
+  ports:
+    - port: 80
+      targetPort: http
+
+---
+# Traefik chiede il certificato a Let's Encrypt (HTTP-01) per ogni host: il
+# DNS dell'host deve puntare al server. L'annotation del resolver è
+# facoltativa, letsencrypt è già il default su websecure.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: myapp
+  annotations:
+    traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt
+spec:
+  rules:
+    - host: myapp.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: myapp
+                port:
+                  number: 80
+
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: myapp-ping
+spec:
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: ping
+              image: busybox:stable
+              command: [wget, -q, -O-, "http://myapp/"]
+              resources:
+                requests:
+                  memory: "16Mi"
+                  cpu: "10m"
+                limits:
+                  memory: "32Mi"

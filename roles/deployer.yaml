@@ -1,0 +1,80 @@
+# Ruolo unico degli utenti k3set: legato con un ClusterRoleBinding (accesso
+# globale) o con un RoleBinding per namespace. Lo applica install.sh.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: k3set-deployer
+  labels:
+    app.kubernetes.io/managed-by: k3set
+rules:
+  - apiGroups: [""]
+    resources:
+      - pods
+      - pods/log
+      - pods/exec
+      - pods/portforward
+      - services
+      - endpoints
+      - secrets
+      - configmaps
+      - persistentvolumeclaims
+    verbs: ["*"]
+
+  # Per kubectl describe e kubectl events.
+  - apiGroups: ["", "events.k8s.io"]
+    resources:
+      - events
+    verbs: ["get", "list", "watch"]
+
+  - apiGroups: ["apps"]
+    resources:
+      - deployments
+      - statefulsets
+      - daemonsets
+      - replicasets
+    verbs: ["*"]
+
+  # Le sottorisorse non sono coperte dalla risorsa madre: kubectl scale
+  # passa da qui.
+  - apiGroups: ["apps"]
+    resources:
+      - deployments/scale
+      - statefulsets/scale
+      - replicasets/scale
+    verbs: ["get", "update", "patch"]
+
+  - apiGroups: ["batch"]
+    resources:
+      - jobs
+      - cronjobs
+    verbs: ["*"]
+
+  - apiGroups: ["networking.k8s.io"]
+    resources:
+      - ingresses
+      - networkpolicies
+    verbs: ["*"]
+
+  - apiGroups: ["autoscaling"]
+    resources:
+      - horizontalpodautoscalers
+    verbs: ["*"]
+
+  # Effettivo solo con accesso globale. La cancellazione di kube-system,
+  # default, k3set e compagni la blocca protect-namespaces.yaml.
+  - apiGroups: [""]
+    resources:
+      - namespaces
+    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+
+  - apiGroups: ["traefik.io"]
+    resources:
+      - middlewares
+      - middlewaretcps
+      - ingressroutes
+      - ingressroutetcps
+      - ingressrouteudps
+      - traefikservices
+      - tlsoptions
+      - serverstransports
+    verbs: ["*"]

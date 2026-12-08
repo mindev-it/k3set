@@ -1,0 +1,39 @@
+# Gli utenti k3set (ServiceAccount nel namespace k3set) non possono
+# cancellare i namespace di sistema. RBAC da solo non sa escludere dei nomi:
+# il ruolo k3set-deployer concede la delete dei namespace, questa policy la
+# toglie per questi. L'amministratore (kubeconfig di k3s) resta libero.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: k3set-protect-namespaces
+  labels:
+    app.kubernetes.io/managed-by: k3set
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    namespaceSelector: {}
+    objectSelector: {}
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["namespaces"]
+        scope: "*"
+  matchConditions:
+    - name: k3set-users
+      expression: "request.userInfo.username.startsWith('system:serviceaccount:k3set:')"
+  validations:
+    - expression: "!(request.name in ['kube-system', 'kube-public', 'kube-node-lease', 'default', 'k3set'])"
+      messageExpression: "'il namespace ' + request.name + ' è protetto da k3set'"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: k3set-protect-namespaces
+  labels:
+    app.kubernetes.io/managed-by: k3set
+spec:
+  policyName: k3set-protect-namespaces
+  validationActions: [Deny]

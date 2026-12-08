@@ -1,0 +1,55 @@
+# Deploy su k3set da GitHub Actions.
+#
+# Sul server:
+#   sudo k3set user add ci-myapp myapp
+#   sudo k3set user kubeconfig ci-myapp --json
+# L'output (una riga) va nel secret KUBECONFIG del repository, insieme a
+# REGISTRY_USERNAME e REGISTRY_PASSWORD se l'immagine è privata.
+#
+# I manifest stanno in k8s/ nel repository (vedi examples/app.yaml).
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  NAMESPACE: myapp
+  DEPLOYMENT: myapp
+  REGISTRY: ghcr.io
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-kubectl@v4
+
+      - name: kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          echo '${{ secrets.KUBECONFIG }}' > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      # La Secret per scaricare l'immagine la crea il deploy, nel namespace
+      # del progetto: sul server non c'è un registry.
+      - name: Credenziali del registry
+        run: |
+          kubectl -n "$NAMESPACE" create secret docker-registry registry-credentials \
+            --docker-server="$REGISTRY" \
+            --docker-username='${{ secrets.REGISTRY_USERNAME }}' \
+            --docker-password='${{ secrets.REGISTRY_PASSWORD }}' \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Apply
+        run: kubectl -n "$NAMESPACE" apply -f k8s/
+
+      # Con imagePullPolicy: Always e un tag che si riusa, il restart
+      # riscarica l'immagine anche se i manifest non sono cambiati.
+      - name: Rollout
+        run: |
+          kubectl -n "$NAMESPACE" rollout restart deployment/"$DEPLOYMENT"
+          kubectl -n "$NAMESPACE" rollout status deployment/"$DEPLOYMENT" --timeout=600s

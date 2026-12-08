@@ -339,7 +339,7 @@ README e di "Stato" qui sotto, e un commit.
   cambiato → README nello stesso commit.
 - Commit in italiano, frase breve come in kubeset-lite. Nessun riferimento a
   Claude nei commit (niente `Co-Authored-By`, niente `Generated with`).
-- Nessun push: il repo non ha remote finché l'utente non lo crea.
+- Push su origin (github.com/mindev-it/k3set) solo quando l'utente lo chiede.
 - Comandi sui server solo sulla VM di prova.
 - Nessun prompt interattivo in `install.sh` e `bin/k3set`: tutto da file,
   argomenti o variabili d'ambiente.

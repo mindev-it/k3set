@@ -15,7 +15,7 @@ Il progetto gemello su podman, per le VM più piccole, è kubeset-lite.
 Su Debian o Ubuntu, da root:
 
 ```bash
-git clone <repo> && cd k3set
+git clone https://github.com/mindev-it/k3set.git && cd k3set
 sudo ./install.sh
 ```
 

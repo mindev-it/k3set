@@ -362,7 +362,11 @@ le prove del piano passate, prima installazione in 3 minuti, rilancio senza
 modifiche in 2 secondi senza riavvii, rimozione di un API domain in 17
 secondi (due riavvii). zram provato sulla VM: 512M lz4, sopravvive al
 reboot insieme a gomemlimit e metrics off; ridimensionamento e `off`
-funzionano. Manca la fase 5 sulla VM (serve la VM ripristinata).
+funzionano. Fase 5 sulla VM ripristinata: installazione di v1.36.2+k3s1,
+update di patch a v1.36.7+k3s1 (35 secondi) e di minor a v1.37.3+k3s1
+(3 minuti e mezzo, chart di Traefik letto 42 dal manifest). `config.yaml`,
+drop-in di gomemlimit, unit di zram e utenti intatti, l'app nel namespace
+dell'utente resta su e risponde. `prune` dopo i due update toglie 507 MB.
 
 Prove locali: container Debian 13 con systemd su Docker (vedi AGENTS.md),
 k3s v1.37.3+k3s1 (canale stable al 2026-12-08), chart di Traefik 42.4.1
@@ -414,8 +418,6 @@ k3s v1.37.3+k3s1 (canale stable al 2026-12-08), chart di Traefik 42.4.1
   `k3s.service.env`), update di patch a v1.36.7+k3s1 e di minor a
   v1.37.3+k3s1. `config.yaml`, drop-in di gomemlimit e utenti intatti.
 - fase 6: commit 61a3a92 in kubeset-lite.
-
-Da fare sulla VM: fase 5, con la VM ripristinata.
 
 Readiness: l'`initialDelaySeconds` minimo di 300 vale solo per la
 livenessProbe (il 300 sulla readiness nel CLAUDE.md di KWO è un refuso,

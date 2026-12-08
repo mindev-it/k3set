@@ -356,8 +356,13 @@ README e di "Stato" qui sotto, e un commit.
 
 ## Stato
 
-Fasi 0-5 sviluppate e provate in locale, fase 6 fatta. Manca la prova sulla
-VM di tutte le fasi.
+Fasi 0-5 sviluppate e provate in locale, fase 6 fatta. Fasi 1-4 provate
+anche sulla VM (2026-12-08, k3s v1.37.3+k3s1, chart di Traefik 42): tutte
+le prove del piano passate, prima installazione in 3 minuti, rilancio senza
+modifiche in 2 secondi senza riavvii, rimozione di un API domain in 17
+secondi (due riavvii). zram provato sulla VM: 512M lz4, sopravvive al
+reboot insieme a gomemlimit e metrics off; ridimensionamento e `off`
+funzionano. Manca la fase 5 sulla VM (serve la VM ripristinata).
 
 Prove locali: container Debian 13 con systemd su Docker (vedi AGENTS.md),
 k3s v1.37.3+k3s1 (canale stable al 2026-12-08), chart di Traefik 42.4.1
@@ -410,8 +415,11 @@ k3s v1.37.3+k3s1 (canale stable al 2026-12-08), chart di Traefik 42.4.1
   v1.37.3+k3s1. `config.yaml`, drop-in di gomemlimit e utenti intatti.
 - fase 6: commit 61a3a92 in kubeset-lite.
 
-Da fare sulla VM: tutte le prove delle fasi 1-5, in più zram con riavvio.
-La fase 5 richiede la VM ripristinata (chiederlo all'utente).
+Da fare sulla VM: fase 5, con la VM ripristinata.
+
+Readiness: l'`initialDelaySeconds` minimo di 300 vale solo per la
+livenessProbe (il 300 sulla readiness nel CLAUDE.md di KWO è un refuso,
+confermato dall'utente): il deploy deve essere rapido.
 
 Aperto:
 

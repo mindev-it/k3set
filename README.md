@@ -15,12 +15,16 @@ Il progetto gemello su podman, per le VM più piccole, è kubeset-lite.
 Su Debian o Ubuntu, da root:
 
 ```bash
+apt-get install -y git         # se manca
 git clone https://github.com/mindev-it/k3set.git && cd k3set
-sudo ./install.sh
+sudo CLUSTER=host5 API_DOMAINS=k3s.example.com ACME_EMAIL=admin@example.com ./install.sh
 ```
 
-Il primo lancio crea `/etc/k3set/k3set.conf` e si ferma: va compilato e
-`install.sh` rilanciato.
+I tre valori finiscono in `/etc/k3set/k3set.conf`, che `install.sh` crea al
+primo lancio. Passati di nuovo più avanti, sostituiscono quelli nel file.
+Lanciato senza `CLUSTER`, `install.sh` si ferma e stampa il comando da
+lanciare, con i valori ricavati dal nome della macchina. In alternativa si
+compila a mano `/etc/k3set/k3set.conf` e si rilancia `./install.sh`:
 
 ```bash
 CLUSTER=host5                  # nome corto del server

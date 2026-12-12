@@ -5,12 +5,21 @@
 #
 #   sudo ./install.sh
 #
+# La prima volta, con i valori di /etc/k3set/k3set.conf (vengono salvati lì;
+# passati di nuovo più avanti, sostituiscono quelli nel file):
+#   sudo CLUSTER=host5 API_DOMAINS=k3s.example.com ACME_EMAIL=a@example.com ./install.sh
+#
 # Solo alla prima installazione, per scegliere la versione di k3s:
 #   sudo K3S_VERSION=v1.xx.y+k3sN ./install.sh
 #   sudo K3S_CHANNEL=stable|latest|v1.xx ./install.sh     (default stable)
 
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
+
+# Valori passati per k3set.conf: bin/k3set li azzera quando viene caricato.
+ARG_CLUSTER=${CLUSTER:-}
+ARG_API_DOMAINS=${API_DOMAINS:-}
+ARG_ACME_EMAIL=${ACME_EMAIL:-}
 
 SRC_DIR=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=bin/k3set
@@ -40,7 +49,46 @@ API_DOMAINS=
 ACME_EMAIL=
 EOF
 fi
-[ -n "$(. "$CONF"; echo "${CLUSTER:-}")" ] || die "compila CLUSTER in $CONF e rilancia install.sh"
+
+# I valori passati sulla riga di comando vanno nel file.
+set_conf() {
+    local key=$1 val=$2
+    [ -n "$val" ] || return 0
+    [[ "$val" =~ ^[A-Za-z0-9@._+,\ -]+$ ]] || die "$key: carattere non ammesso in '$val'"
+    if grep -q "^$key=" "$CONF"; then
+        sed -i "s|^$key=.*|$key=\"$val\"|" "$CONF"
+    else
+        echo "$key=\"$val\"" >> "$CONF"
+    fi
+    log "$key=$val salvato in $CONF"
+}
+set_conf CLUSTER "$ARG_CLUSTER"
+set_conf API_DOMAINS "$ARG_API_DOMAINS"
+set_conf ACME_EMAIL "$ARG_ACME_EMAIL"
+
+if [ -z "$(. "$CONF"; echo "${CLUSTER:-}")" ]; then
+    fqdn=$(hostname -f 2>/dev/null || hostname)
+    short=${fqdn%%.*}
+    [[ "$short" =~ $NAME_RE ]] || short=host1
+    [[ "$fqdn" == *.* ]] || fqdn=k3s.example.com
+    cat >&2 <<EOF
+
+k3set: prima di installare servono il nome del server e i suoi domini.
+Rilancia passandoli (questi sono ricavati dal nome della macchina, correggili
+se serve):
+
+  CLUSTER=$short API_DOMAINS=$fqdn ACME_EMAIL=tu@example.com $0
+
+  CLUSTER      nome corto del server, minuscole, cifre e trattini. Diventa
+               il nome del nodo e non cambia più.
+  API_DOMAINS  nomi DNS che puntano a questo server, separati da virgola.
+               Il primo va nei kubeconfig. Vuoto: si usa l'IP.
+  ACME_EMAIL   email per gli avvisi di Let's Encrypt (facoltativa).
+
+Oppure scrivili in $CONF e rilancia $0.
+EOF
+    exit 1
+fi
 load_conf
 
 # 2. Pacchetti. yq è quello Python di Debian (sintassi jq).

@@ -103,7 +103,6 @@ k3s_version() {
 
 # Attende l'API server e il nodo Ready.
 wait_ready() {
-    local i
     for _ in $(seq 1 90); do
         if kubectl get --raw /readyz >/dev/null 2>&1 \
             && kubectl wait --for=condition=Ready node --all --timeout=5s >/dev/null 2>&1; then
